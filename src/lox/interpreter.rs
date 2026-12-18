@@ -287,6 +287,9 @@ impl Interpreter {
                 }
                 val
             }
+            Expr::This { id, keyword } => {
+                todo!()
+            }
             Expr::Binary {
                 left,
                 operator,

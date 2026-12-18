@@ -43,6 +43,10 @@ pub enum Expr {
         object: Box<Expr>,
         name: Token,
     },
+    This {
+        id: ExprId,
+        keyword: Token,
+    },
 }
 
 impl Expr {
@@ -173,15 +177,14 @@ impl Expr {
                         .join(", ")
                 )
             }
-            Expr::Get { object, name } => {
+            Expr::Get { .. } => {
                 format!("TODO: Get Expressions")
             }
-            Expr::Set {
-                value,
-                object,
-                name,
-            } => {
+            Expr::Set { .. } => {
                 format!("TODO: Set Expressions")
+            }
+            Expr::This { .. } => {
+                format!("TODO: This Expressions")
             }
         };
 
@@ -301,7 +304,7 @@ else {}"#,
 
                 format!("return")
             }
-            Stmt::Class { name, methods } => {
+            Stmt::Class { .. } => {
                 format!("TODO: Class")
             }
         };

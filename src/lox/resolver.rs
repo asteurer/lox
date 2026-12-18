@@ -81,6 +81,13 @@ impl Resolver {
                 Resolver::declare(resolve, name)?;
                 Resolver::define(resolve, name);
 
+                // Declare 'this' as a variable
+                resolve.begin_scope();
+                let last = resolve.scopes.len() - 1;
+                if let Some(scope) = resolve.scopes.get_mut(last) {
+                    scope.insert("this", true);
+                }
+
                 for method in methods {
                     resolve.fun_type = FunType::Method;
                     let Stmt::FunctionDef { params, body, .. } = method else {
@@ -88,6 +95,7 @@ impl Resolver {
                     };
                     Resolver::resolve_function_stmt(&params, &body, resolve, locals)?;
                 }
+                resolve.end_scope();
             }
         }
         Ok(())
@@ -166,6 +174,7 @@ impl Resolver {
                 Resolver::resolve_expr(value, resolve, locals)?;
                 Resolver::resolve_expr(object, resolve, locals)?;
             }
+            Expr::This { keyword, id } => Resolver::resolve_local(id, resolve, keyword, locals)?,
         }
 
         Ok(())

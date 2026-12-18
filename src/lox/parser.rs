@@ -395,6 +395,13 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Literal(self.previous()));
         }
 
+        if self.match_(|t| matches!(t, TokenType::This)) {
+            return Ok(Expr::This {
+                keyword: self.previous(),
+                id: self.next_id(),
+            });
+        }
+
         if self.match_(|t| matches!(t, TokenType::Ident(_))) {
             return Ok(Expr::Variable {
                 name: self.previous(),
