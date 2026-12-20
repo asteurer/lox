@@ -40,7 +40,7 @@ impl Resolver {
             Stmt::FunctionDef { name, params, body } => {
                 Resolver::declare(resolve, name)?;
                 Resolver::define(resolve, name);
-                Resolver::resolve_function_stmt(params, body, resolve, locals)?;
+                Resolver::resolve_function_stmt(name, params, body, resolve, locals)?;
             }
             Stmt::Expr(expr) => {
                 Resolver::resolve_expr(expr, resolve, locals)?;
@@ -65,6 +65,14 @@ impl Resolver {
                 }
 
                 if let Some(v) = value {
+                    println!("FUN TYPE: {:?}", resolve.fun_type);
+                    if matches!(resolve.fun_type, FunType::Initializer) {
+                        bail!(Lox::error(
+                            keyword,
+                            "Can't return a value from an initializer."
+                        ))
+                    }
+
                     Resolver::resolve_expr(v, resolve, locals)?;
                 }
             }
@@ -80,22 +88,27 @@ impl Resolver {
             Stmt::Class { name, methods } => {
                 Resolver::declare(resolve, name)?;
                 Resolver::define(resolve, name);
+                let enclosing_class = resolve.class_type;
+                resolve.class_type = ClassType::Class;
 
                 // Declare 'this' as a variable
                 resolve.begin_scope();
                 let last = resolve.scopes.len() - 1;
                 if let Some(scope) = resolve.scopes.get_mut(last) {
-                    scope.insert("this", true);
+                    scope.insert("this".to_string(), true);
                 }
 
                 for method in methods {
                     resolve.fun_type = FunType::Method;
-                    let Stmt::FunctionDef { params, body, .. } = method else {
+
+                    let Stmt::FunctionDef { params, body, name } = method else {
                         unreachable!("found non-function statements in class method list")
                     };
-                    Resolver::resolve_function_stmt(&params, &body, resolve, locals)?;
+
+                    Resolver::resolve_function_stmt(name, &params, &body, resolve, locals)?;
                 }
                 resolve.end_scope();
+                resolve.class_type = enclosing_class;
             }
         }
         Ok(())
@@ -174,7 +187,12 @@ impl Resolver {
                 Resolver::resolve_expr(value, resolve, locals)?;
                 Resolver::resolve_expr(object, resolve, locals)?;
             }
-            Expr::This { keyword, id } => Resolver::resolve_local(id, resolve, keyword, locals)?,
+            Expr::This { keyword, id } => {
+                if matches!(resolve.class_type, ClassType::None) {
+                    bail!(Lox::error(keyword, "Can't use 'this' outside of a class."))
+                }
+                Resolver::resolve_local(id, resolve, keyword, locals)?
+            }
         }
 
         Ok(())
@@ -197,12 +215,18 @@ impl Resolver {
     }
 
     fn resolve_function_stmt(
+        name: &Token,
         params: &[Token],
         body: &Stmt,
         resolve: &mut Resolve,
         locals: &mut HashMap<ExprId, usize>,
     ) -> Result<()> {
-        resolve.fun_type = FunType::Function;
+        if name.ty.lexeme().eq("init") {
+            resolve.fun_type = FunType::Initializer;
+        } else {
+            resolve.fun_type = FunType::Function;
+        }
+
         resolve.begin_scope();
 
         for param in params {
@@ -220,6 +244,7 @@ impl Resolver {
 pub struct Resolve {
     pub scopes: Vec<HashMap<String, bool>>,
     pub fun_type: FunType,
+    pub class_type: ClassType,
 }
 
 impl Resolve {
@@ -227,6 +252,7 @@ impl Resolve {
         Resolve {
             scopes: vec![],
             fun_type: FunType::None,
+            class_type: ClassType::None,
         }
     }
 
@@ -239,8 +265,16 @@ impl Resolve {
     }
 }
 
+#[derive(Debug)]
 pub enum FunType {
     None,
     Function,
     Method,
+    Initializer,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum ClassType {
+    None,
+    Class,
 }

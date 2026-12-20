@@ -1,13 +1,16 @@
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use crate::lox::{
-    Lox,
-    ast::{Expr, ExprId, Stmt},
-    class::{Class, Instance},
-    environment::Environment,
-    function::{LoxCallable, LoxFunction, native},
-    resolver::Resolver,
-    token::TokenType,
+use crate::{
+    lox::{
+        Lox,
+        ast::{Expr, ExprId, Stmt},
+        class::{Class, Instance},
+        environment::Environment,
+        function::{LoxCallable, LoxFunction, native},
+        resolver::Resolver,
+        token::{Token, TokenType},
+    },
+    new_env,
 };
 use anyhow::{Result, bail};
 use bumpalo::Bump;
@@ -118,33 +121,36 @@ pub enum ControlFlow {
 pub struct Interpreter;
 
 impl Interpreter {
-    pub fn interpret(arena: &Bump, enclosing: Option<&Environment>, ast: &[Stmt]) -> Result<()> {
+    pub fn interpret(
+        arena: &Bump,
+        enclosing: Option<Rc<RefCell<Environment>>>,
+        ast: &[Stmt],
+    ) -> Result<()> {
         let mut locals: HashMap<ExprId, usize> = HashMap::new();
         Resolver::resolve(ast, &mut locals)?;
 
-        let env = Environment::new_in(arena, enclosing);
-        Interpreter::add_native_functions(env)?;
+        let env = new_env!(enclosing);
+        Interpreter::add_native_functions(env.clone())?;
 
         for stmt in ast {
             println!("STATEMENT: {}", Stmt::parenthesize(stmt));
-            Interpreter::execute_statement(arena, env, stmt, &mut locals)?;
+            Interpreter::execute_statement(env.clone(), stmt, &mut locals)?;
         }
 
         Ok(())
     }
 
     pub fn execute_statement(
-        arena: &Bump,
-        env: &Environment,
+        env: Rc<RefCell<Environment>>,
         stmt: &Stmt,
         locals: &mut HashMap<ExprId, usize>,
     ) -> Result<ControlFlow> {
         match stmt {
             Stmt::Expr(expr) => {
-                Interpreter::evaluate_expr(arena, env, expr, locals)?;
+                Interpreter::evaluate_expr(env, expr, locals)?;
             }
             Stmt::Print(expr) => {
-                let val = Interpreter::evaluate_expr(arena, env, expr, locals)?;
+                let val = Interpreter::evaluate_expr(env, expr, locals)?;
                 println!("{val}");
             }
             Stmt::Var {
@@ -156,16 +162,16 @@ impl Interpreter {
                     _ => unreachable!(),
                 };
                 let value = if let Some(expr) = initializer {
-                    Interpreter::evaluate_expr(arena, env, expr, locals)?
+                    Interpreter::evaluate_expr(env.clone(), expr, locals)?
                 } else {
                     Value::Nil
                 };
-                env.define(name, value);
+                env.borrow_mut().define(name, value);
             }
             Stmt::Block(stmts) => {
-                let env = Environment::new_in(arena, Some(env));
+                let env = new_env!(Some(env));
                 for stmt in stmts {
-                    parse_control_flow!(Interpreter::execute_statement(arena, env, stmt, locals)?)
+                    parse_control_flow!(Interpreter::execute_statement(env.clone(), stmt, locals)?)
                 }
             }
             Stmt::If {
@@ -173,58 +179,63 @@ impl Interpreter {
                 then_branch,
                 else_branch,
             } => {
-                let env = Environment::new_in(arena, Some(env));
-                let condition = Interpreter::evaluate_expr(arena, env, &condition, locals)?;
+                let env = new_env!(Some(env));
+                let condition = Interpreter::evaluate_expr(env.clone(), &condition, locals)?;
                 let condition_inner = Interpreter::extract_bool(&condition)?;
 
                 if condition_inner {
                     parse_control_flow!(Interpreter::execute_statement(
-                        arena,
-                        env,
+                        env.clone(),
                         then_branch,
                         locals
                     )?)
                 }
 
                 if !condition_inner && let Some(stmt) = else_branch {
-                    parse_control_flow!(Interpreter::execute_statement(arena, env, stmt, locals)?)
+                    parse_control_flow!(Interpreter::execute_statement(env, stmt, locals)?)
                 }
             }
             Stmt::While { condition, body } => {
                 while Interpreter::extract_bool(&Interpreter::evaluate_expr(
-                    arena, env, condition, locals,
+                    env.clone(),
+                    condition,
+                    locals,
                 )?)? {
-                    parse_control_flow!(Interpreter::execute_statement(arena, env, body, locals)?)
+                    parse_control_flow!(Interpreter::execute_statement(env.clone(), body, locals)?)
                 }
             }
             Stmt::FunctionDef { name, .. } => {
-                env.define(
+                env.borrow_mut().define(
                     name.ty.lexeme(),
-                    Value::Function(Callable::Lox(LoxFunction::new(stmt))),
+                    Value::Function(Callable::Lox(LoxFunction::new(stmt, env.clone(), false))),
                 );
             }
             Stmt::Return { value, .. } => {
                 let mut ret_val = ControlFlow::None;
                 if let Some(v) = value {
-                    ret_val =
-                        ControlFlow::Return(Interpreter::evaluate_expr(arena, env, v, locals)?);
+                    ret_val = ControlFlow::Return(Interpreter::evaluate_expr(env, v, locals)?);
                 }
 
                 return Ok(ret_val);
             }
             Stmt::Class { name, methods } => {
-                env.define(name.ty.lexeme(), Value::Nil);
+                env.borrow_mut().define(name.ty.lexeme(), Value::Nil);
 
                 let mut collected_methods = HashMap::new();
                 for method in methods {
                     let Stmt::FunctionDef { name, .. } = method else {
                         unreachable!("class methods contain non-function statements")
                     };
-                    collected_methods.insert(name.ty.lexeme(), LoxFunction::new(method));
+                    let name = name.ty.lexeme();
+                    collected_methods.insert(
+                        name.clone(),
+                        LoxFunction::new(method, env.clone(), name.eq("init")),
+                    );
                 }
 
                 let class = Class::new(name.ty.lexeme(), collected_methods);
-                env.assign(&name.ty.lexeme(), Value::Function(Callable::Class(class)))?;
+                env.borrow_mut()
+                    .assign(&name.ty.lexeme(), Value::Function(Callable::Class(class)))?;
             }
         }
 
@@ -232,8 +243,7 @@ impl Interpreter {
     }
 
     fn evaluate_expr(
-        arena: &Bump,
-        env: &Environment,
+        env: Rc<RefCell<Environment>>,
         expr: &Expr,
         locals: &mut HashMap<ExprId, usize>,
     ) -> Result<Value> {
@@ -246,16 +256,10 @@ impl Interpreter {
                 TokenType::Nil => Value::Nil,
                 _ => unreachable!(),
             },
-            Expr::Variable { name, id } => {
-                if let Some(distance) = locals.get(id) {
-                    env.get_at(distance, name.ty.lexeme())?
-                } else {
-                    env.get(&name.ty.lexeme())?
-                }
-            }
-            Expr::Grouping(expr) => Interpreter::evaluate_expr(arena, env, expr, locals)?,
+            Expr::Variable { name, id } => look_up_variable(env, locals, *id, name)?,
+            Expr::Grouping(expr) => Interpreter::evaluate_expr(env, expr, locals)?,
             Expr::Unary { operator, expr } => {
-                let resolved = Interpreter::evaluate_expr(arena, env, expr, locals)?;
+                let resolved = Interpreter::evaluate_expr(env, expr, locals)?;
                 match operator.ty {
                     TokenType::Bang => {
                         let val = match resolved {
@@ -279,24 +283,23 @@ impl Interpreter {
                 }
             }
             Expr::Assign { name, value, id } => {
-                let val = Interpreter::evaluate_expr(arena, env, value, locals)?;
+                let val = Interpreter::evaluate_expr(env.clone(), value, locals)?;
                 if let Some(distance) = locals.get(id) {
-                    env.assign_at(distance, &name.ty.lexeme(), val.clone())?;
+                    env.borrow_mut()
+                        .assign_at(*distance, &name.ty.lexeme(), val.clone())?;
                 } else {
-                    env.assign(&name.ty.lexeme(), val.clone())?;
+                    env.borrow_mut().assign(&name.ty.lexeme(), val.clone())?;
                 }
                 val
             }
-            Expr::This { id, keyword } => {
-                todo!()
-            }
+            Expr::This { id, keyword } => look_up_variable(env, locals, *id, keyword)?,
             Expr::Binary {
                 left,
                 operator,
                 right,
             } => {
-                let left_resolved = Interpreter::evaluate_expr(arena, env, &**left, locals)?;
-                let right_resolved = Interpreter::evaluate_expr(arena, env, &**right, locals)?;
+                let left_resolved = Interpreter::evaluate_expr(env.clone(), &**left, locals)?;
+                let right_resolved = Interpreter::evaluate_expr(env, &**right, locals)?;
 
                 match operator.ty {
                     TokenType::Minus => {
@@ -346,7 +349,7 @@ impl Interpreter {
                 operator,
                 right,
             } => {
-                let left = Interpreter::evaluate_expr(arena, env, left, locals)?;
+                let left = Interpreter::evaluate_expr(env.clone(), left, locals)?;
                 let left_inner = Interpreter::extract_bool(&left)?;
 
                 if matches!(operator.ty, TokenType::Or) {
@@ -361,10 +364,10 @@ impl Interpreter {
                     }
                 }
 
-                Interpreter::evaluate_expr(arena, env, right, locals)?
+                Interpreter::evaluate_expr(env, right, locals)?
             }
             Expr::Get { object, name } => {
-                let obj = Interpreter::evaluate_expr(arena, env, object, locals)?;
+                let obj = Interpreter::evaluate_expr(env, object, locals)?;
                 if let Value::ClassInstance(inst) = obj {
                     return Ok(inst.get(name)?);
                 } else {
@@ -376,9 +379,9 @@ impl Interpreter {
                 object,
                 name,
             } => {
-                let mut obj = Interpreter::evaluate_expr(arena, env, object, locals)?;
+                let mut obj = Interpreter::evaluate_expr(env.clone(), object, locals)?;
                 if let Value::ClassInstance(ref mut i) = obj {
-                    let val = Interpreter::evaluate_expr(arena, env, value, locals)?;
+                    let val = Interpreter::evaluate_expr(env, value, locals)?;
                     i.set(name, val);
                 } else {
                     bail!(Lox::error(name, "Only class instances have fields"));
@@ -394,10 +397,10 @@ impl Interpreter {
             } => {
                 let mut resolved_args = vec![];
                 for arg in args {
-                    resolved_args.push(Interpreter::evaluate_expr(arena, env, arg, locals)?);
+                    resolved_args.push(Interpreter::evaluate_expr(env.clone(), arg, locals)?);
                 }
 
-                match Interpreter::evaluate_expr(arena, env, callee, locals)? {
+                match Interpreter::evaluate_expr(env, callee, locals)? {
                     Value::Function(callable) => match callable {
                         Callable::Lox(f) => {
                             if args.len() as u8 != f.arity() {
@@ -410,7 +413,7 @@ impl Interpreter {
                                     )
                                 ))
                             }
-                            let res = f.call(arena, Some(env), &resolved_args, locals)?;
+                            let res = f.call(&resolved_args, locals)?;
                             return Ok(res);
                         }
                         Callable::Native { name, arity, fun } => {
@@ -439,7 +442,7 @@ impl Interpreter {
                                 ))
                             }
 
-                            return Ok(class.call(arena, None, &[], locals)?);
+                            return Ok(class.call(&[], locals)?);
                         }
                     },
 
@@ -459,8 +462,8 @@ impl Interpreter {
         }
     }
 
-    fn add_native_functions(env: &Environment) -> Result<()> {
-        env.define(
+    fn add_native_functions(env: Rc<RefCell<Environment>>) -> Result<()> {
+        env.borrow_mut().define(
             "clock".to_string(),
             Value::Function(Callable::Native {
                 name: "clock",
@@ -469,7 +472,7 @@ impl Interpreter {
             }),
         );
 
-        env.define(
+        env.borrow_mut().define(
             "sleep".to_string(),
             Value::Function(Callable::Native {
                 name: "sleep",
@@ -478,5 +481,18 @@ impl Interpreter {
             }),
         );
         Ok(())
+    }
+}
+
+fn look_up_variable(
+    env: Rc<RefCell<Environment>>,
+    locals: &mut HashMap<ExprId, usize>,
+    id: usize,
+    name: &Token,
+) -> Result<Value> {
+    if let Some(distance) = locals.get(&id) {
+        env.borrow().get_at(*distance, name.ty.lexeme())
+    } else {
+        env.borrow().get(&name.ty.lexeme())
     }
 }

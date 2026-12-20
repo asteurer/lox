@@ -1,34 +1,43 @@
-use std::{collections::HashMap, fmt::Display};
+use std::{cell::RefCell, collections::HashMap, fmt::Display, rc::Rc};
 
-use crate::lox::{
-    ast::{ExprId, Stmt},
-    environment::Environment,
-    interpreter::{ControlFlow, Interpreter, Value},
+use crate::{
+    lox::{
+        ast::{ExprId, Stmt},
+        class::Instance,
+        environment::Environment,
+        interpreter::{ControlFlow, Interpreter, Value},
+    },
+    new_env,
 };
 use anyhow::{Result, bail};
-use bumpalo::Bump;
 
 pub trait LoxCallable {
-    fn call(
-        &self,
-        arena: &Bump,
-        env: Option<&Environment>,
-        args: &[Value],
-        locals: &mut HashMap<ExprId, usize>,
-    ) -> Result<Value>;
+    fn call(&self, args: &[Value], locals: &mut HashMap<ExprId, usize>) -> Result<Value>;
     fn arity(&self) -> u8;
 }
 
 #[derive(Clone, Debug)]
 pub struct LoxFunction {
     fun_decl: Stmt,
+    enclosing: Rc<RefCell<Environment>>,
+    is_initializer: bool,
 }
 
 impl LoxFunction {
-    pub fn new(fun: &Stmt) -> Self {
+    pub fn new(fun: &Stmt, enclosing: Rc<RefCell<Environment>>, is_initializer: bool) -> Self {
         LoxFunction {
             fun_decl: fun.clone(),
+            enclosing,
+            is_initializer,
         }
+    }
+
+    pub fn bind(&self, instance: Instance) -> LoxFunction {
+        let enclosing = new_env!(Some(self.enclosing.clone()));
+        enclosing
+            .borrow_mut()
+            .define("this".to_string(), Value::ClassInstance(instance));
+        LoxFunction::new(&self.fun_decl, enclosing, self.is_initializer)
     }
 }
 
@@ -40,23 +49,21 @@ impl LoxCallable for LoxFunction {
         }
     }
 
-    fn call(
-        &self,
-        arena: &Bump,
-        env: Option<&Environment>,
-        args: &[Value],
-        locals: &mut HashMap<ExprId, usize>,
-    ) -> Result<Value> {
-        let env = Environment::new_in(arena, env);
+    fn call(&self, args: &[Value], locals: &mut HashMap<ExprId, usize>) -> Result<Value> {
+        let env = new_env!(Some(self.enclosing.clone()));
+        if self.is_initializer {
+            return env.borrow_mut().get_at(0, "this".to_string());
+        }
+
         if let Stmt::FunctionDef { params, body, .. } = &self.fun_decl {
             for i in 0..params.len() {
-                env.define(
+                env.borrow_mut().define(
                     params.get(i).unwrap().ty.lexeme(),
                     args.get(i).unwrap().clone(),
                 );
             }
 
-            match Interpreter::execute_statement(arena, env, body, locals)? {
+            match Interpreter::execute_statement(env, body, locals)? {
                 ControlFlow::None => Ok(Value::Nil),
                 ControlFlow::Return(v) => Ok(v),
             }

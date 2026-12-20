@@ -206,7 +206,10 @@ impl<'a> Parser<'a> {
 
     fn function_declaration(&mut self, kind: &str) -> Result<Stmt> {
         let name = self
-            .consume(&TokenType::Ident("placeholder".to_string()), "HELP!!!")?
+            .consume(
+                &TokenType::Ident("placeholder".to_string()),
+                "Expect function identifier after 'fun' keyword",
+            )?
             .expect("unreachable");
 
         self.consume(&TokenType::LeftParen, &format!("Expect {kind} name"))?;

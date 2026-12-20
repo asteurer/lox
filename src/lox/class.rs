@@ -1,6 +1,5 @@
 use crate::lox::{
     Lox,
-    environment::Environment,
     function::{LoxCallable, LoxFunction},
     interpreter::{Callable, Value},
     token::Token,
@@ -28,20 +27,27 @@ impl std::fmt::Display for Class {
 
 impl LoxCallable for Class {
     fn arity(&self) -> u8 {
+        if let Some(initializer) = self.methods.get("init") {
+            return initializer.arity();
+        }
         0
     }
 
     fn call(
         &self,
-        _arena: &bumpalo::Bump,
-        _env: Option<&Environment>,
-        _args: &[Value],
-        _locals: &mut std::collections::HashMap<super::ast::ExprId, usize>,
+        args: &[Value],
+        locals: &mut std::collections::HashMap<super::ast::ExprId, usize>,
     ) -> anyhow::Result<Value> {
-        Ok(Value::ClassInstance(Instance {
+        let instance = Instance {
             class: self.clone(),
             fields: HashMap::new(),
-        }))
+        };
+
+        if let Some(initializer) = self.methods.get("init") {
+            initializer.bind(instance.clone()).call(args, locals)?;
+        };
+
+        Ok(Value::ClassInstance(instance))
     }
 }
 
@@ -56,7 +62,9 @@ impl Instance {
         if let Some(v) = self.fields.get(&name.ty.lexeme()) {
             Ok(v.clone())
         } else if let Some(f) = self.class.methods.get(&name.ty.lexeme()).cloned() {
-            Ok(Value::Function(Callable::Lox(f)))
+            let this = self.to_owned();
+            let fun = f.bind(this);
+            Ok(Value::Function(Callable::Lox(fun)))
         } else {
             bail!(Lox::error(
                 name,
